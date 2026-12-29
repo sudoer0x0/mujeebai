@@ -4,31 +4,8 @@ import { createClient } from "@supabase/supabase-js";
 import { clientEnv } from "@/lib/env";
 import type { Database, Tables } from "@/types/database";
 
-/**
- * Cross-request cache for the platform's global configuration.
- *
- * Models, providers, plans, entitlements, feature flags and system
- * settings are the same for every visitor and change only when an
- * administrator edits them — yet they were re-read from the database on
- * essentially every request. Each round trip to this project costs ~190ms,
- * so a single page load was spending most of its time re-fetching data
- * that had not changed in days.
- *
- * Two things make this safe:
- *
- * 1. **No user data passes through here.** Everything cached is
- *    world-readable configuration that the RLS policies already expose to
- *    anonymous callers. Nothing user-scoped is cached across requests.
- * 2. **A dedicated cookie-less client.** `unstable_cache` forbids reading
- *    cookies inside the cached function, and using the request's session
- *    client would risk caching one user's view for everyone. This client
- *    carries the anon key and no session at all.
- *
- * Admin writes call `revalidateRegistry()`, so an edit is visible
- * immediately rather than after the TTL.
- */
-
 const REGISTRY_TAG = "mujeeb:registry";
+const MEMORY_TTL_MS = 60_000;
 
 /** Anonymous, session-free client. Safe to use inside a cached function. */
 function publicClient() {
@@ -47,11 +24,17 @@ export interface RegistrySnapshot {
 }
 
 /**
- * Loads the whole snapshot in one parallel batch.
+ * In-memory isolate cache + in-flight deduplication.
  *
- * Six queries issued together cost about one round trip in wall-clock
- * terms, and only on a cache miss.
+ * On Cloudflare Workers (where OpenNext's default incremental cache is a no-op
+ * without R2/KV), `unstable_cache` alone re-runs all 6 Supabase queries on
+ * every call — quickly exhausting the 50-subrequest per-invocation limit on
+ * `/api/chat`. Caching the snapshot in memory for 60s and deduplicating
+ * concurrent calls keeps subrequests minimal and chat latency low.
  */
+let memorySnapshot: { data: RegistrySnapshot; expiresAt: number } | null = null;
+let inflightSnapshot: Promise<RegistrySnapshot> | null = null;
+
 async function loadRegistry(): Promise<RegistrySnapshot> {
   const supabase = publicClient();
 
@@ -64,7 +47,7 @@ async function loadRegistry(): Promise<RegistrySnapshot> {
     supabase.from("system_settings").select("key, value"),
   ]);
 
-  return {
+  const snapshot: RegistrySnapshot = {
     models: models.data ?? [],
     providers: providers.data ?? [],
     plans: plans.data ?? [],
@@ -72,21 +55,47 @@ async function loadRegistry(): Promise<RegistrySnapshot> {
     featureFlags: Object.fromEntries((flags.data ?? []).map((row) => [row.key, row.enabled])),
     settings: Object.fromEntries((settings.data ?? []).map((row) => [row.key, row.value])),
   };
+
+  // Only cache valid non-empty snapshots so transient network errors don't poison the isolate.
+  if (snapshot.models.length > 0 && snapshot.providers.length > 0) {
+    memorySnapshot = { data: snapshot, expiresAt: Date.now() + MEMORY_TTL_MS };
+  }
+
+  return snapshot;
 }
 
-export const getRegistry = unstable_cache(loadRegistry, ["mujeeb-registry"], {
+const nextCachedRegistry = unstable_cache(loadRegistry, ["mujeeb-registry"], {
   tags: [REGISTRY_TAG],
-  // A ceiling, not the primary mechanism — admin writes revalidate the
-  // tag explicitly. This just bounds staleness if a write path is ever
-  // added without one.
   revalidate: 60,
 });
+
+export async function getRegistry(): Promise<RegistrySnapshot> {
+  if (memorySnapshot && Date.now() < memorySnapshot.expiresAt) {
+    return memorySnapshot.data;
+  }
+  if (inflightSnapshot) {
+    return inflightSnapshot;
+  }
+  inflightSnapshot = nextCachedRegistry()
+    .then((snapshot) => {
+      if (snapshot.models.length > 0 && snapshot.providers.length > 0) {
+        memorySnapshot = { data: snapshot, expiresAt: Date.now() + MEMORY_TTL_MS };
+      }
+      return snapshot;
+    })
+    .finally(() => {
+      inflightSnapshot = null;
+    });
+  return inflightSnapshot;
+}
 
 /**
  * Drops the cached snapshot. Call from every admin action that edits
  * models, providers, plans, entitlements, flags or settings.
  */
 export async function revalidateRegistry(): Promise<void> {
+  memorySnapshot = null;
+  inflightSnapshot = null;
   const { revalidateTag } = await import("next/cache");
   revalidateTag(REGISTRY_TAG);
 }
